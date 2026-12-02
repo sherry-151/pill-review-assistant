@@ -19,3 +19,6 @@ data/challenge-yolo-v001/
 runs/
 data/control-yolo-v001/
 data/derived/
+data/mix-pi-v001/*
+!data/mix-pi-v001/manifest.csv
+!data/mix-pi-v001/dataset.yaml

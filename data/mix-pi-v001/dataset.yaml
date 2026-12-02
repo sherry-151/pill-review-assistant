@@ -1,0 +1,8 @@
+path: "/Users/sherry/筱唯116研究所/projects/pill-review-assistant/data/mix-pi-v001"
+train: images/train
+val: images/val
+names:
+  0: drug001
+  1: drug002
+  2: drug003
+  3: drug004
