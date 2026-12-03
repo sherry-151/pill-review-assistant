@@ -38,10 +38,12 @@ from pathlib import Path
 ROI = (768, 432, 3840, 2160)
 SETTINGS = dict(conf=0.25, iou=0.7, imgsz=640, rect=False, verbose=False, device='cpu')
 NEW_MODEL_SHA = 'db4c6a3ec096ea20b9448bb397c2033cfa68b996ce3825438554c708f52cd0bb'
-ANSWERS_SHA = 'beba620c219385563ae007b0562a053f42f7f3cc8a1629acffa2ba1fa20fa3f2'
+# Answer lists committed before capture: the 12/3 live set and the mixed-drug set.
+ANSWERS_SHA = {'beba620c219385563ae007b0562a053f42f7f3cc8a1629acffa2ba1fa20fa3f2': '實拍清單',
+               'b4e7502db61cb122f53a47cd55a2237486badd221701e55b4330bf754f089cdf': '混藥清單'}
 DRUGS = ['消氣爽', '丙氯陪拉辛', '安離痛', '膠囊']
 RETAKE_REASONS = {'1': '對焦失敗、畫面明顯模糊', '2': '程式錯誤沒有產生結果'}
-LOG_FIELDS = ['編號', '組別', '嘗試', '檔名', '原圖SHA256', '裁切SHA256', '實際擺放', '預測', '全對',
+LOG_FIELDS = ['編號', '組別', '嘗試', '檔名', '原圖SHA256', '裁切SHA256', '處方', '實際擺放', '預測', '全對',
               '信心值', '拍照秒', '辨識秒', '總秒數', '狀態', '重拍原因', '時間']
 
 
@@ -60,7 +62,8 @@ def now() -> str:
 def parse_counts(text: str) -> list[int]:
     counts = [0, 0, 0, 0]
     for name, n in re.findall(r'([^、×（）]+)×(\d+)', text):
-        counts[DRUGS.index(name.strip())] += int(n)
+        if name.strip() in DRUGS:  # 外來藥 F1、F2 不在模型類別內，不計入
+            counts[DRUGS.index(name.strip())] += int(n)
     return counts
 
 
@@ -119,7 +122,8 @@ def main() -> None:
     model_path, answers_path = Path(args.model).expanduser(), Path(args.answers).expanduser()
     if sha256(model_path) != NEW_MODEL_SHA:
         sys.exit('模型雜湊和凍結的 selected.pt 不同，已停止。')
-    if sha256(answers_path) != ANSWERS_SHA:
+    answers_sha = sha256(answers_path)
+    if answers_sha not in ANSWERS_SHA:
         sys.exit('答案清單和拍攝前提交的版本不同，已停止。')
     if args.fake_camera:
         extra, lock_info = [], dict(fake_camera=str(args.fake_camera))
@@ -129,10 +133,12 @@ def main() -> None:
         extra, lock_info = lock_args(Path(args.lock).expanduser())
     with open(answers_path, encoding='utf-8-sig') as f:
         items = list(csv.DictReader(f))
+    # 混藥清單有「處方」欄：改成和處方比對，不符就警示。
+    prescription_mode = '處方' in items[0]
 
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
-    fingerprint = dict(model_sha256=NEW_MODEL_SHA, answers_sha256=ANSWERS_SHA,
+    fingerprint = dict(model_sha256=NEW_MODEL_SHA, answers_sha256=answers_sha,
                        script_sha256=sha256(__file__), camera=lock_info, settings=SETTINGS, roi=list(ROI))
     meta_path = out / 'session_meta.json'
     meta = json.loads(meta_path.read_text()) if meta_path.exists() else None
@@ -182,6 +188,7 @@ def main() -> None:
 
     def shoot(item: dict) -> None:
         truth = parse_counts(item['實際擺放'])
+        target = parse_counts(item['處方']) if prescription_mode else truth
         while True:
             taken = [int(m.group(1)) for p in out.iterdir()
                      if (m := re.fullmatch(re.escape(item['編號']) + r'_a(\d+)\.jpg', p.name))]
@@ -199,17 +206,23 @@ def main() -> None:
             result = model.predict(np.asarray(crop)[:, :, ::-1], **SETTINGS)[0]
             classes = [int(c) for c in result.boxes.cls.tolist()]
             predicted = [classes.count(i) for i in range(4)]
-            ok = predicted == truth
+            ok = predicted == target
             t2 = time.perf_counter()
             print(f"\n   辨識結果：{fmt(predicted)}")
-            print(f"   實際擺放：{fmt(truth)}")
-            print(f"   {'✅ 全對' if ok else '❌ 不符'}　總共 {t2 - t0:.2f} 秒（拍照 {t1 - t0:.2f}、辨識 {t2 - t1:.2f}）")
+            if prescription_mode:
+                print(f"   處方　　：{fmt(target)}")
+                verdict = '✅ 符合處方' if ok else '⚠️  與處方不符（警示）'
+            else:
+                print(f"   實際擺放：{fmt(truth)}")
+                verdict = '✅ 全對' if ok else '❌ 不符'
+            print(f"   {verdict}　總共 {t2 - t0:.2f} 秒（拍照 {t1 - t0:.2f}、辨識 {t2 - t1:.2f}）")
             t_shown = time.perf_counter()
             crop_path = photo.with_name(photo.stem + '_crop.png')
             crop.save(crop_path)
             result.save(filename=str(photo.with_name(photo.stem + '_pred.jpg')))
             row = {'編號': item['編號'], '組別': item['組別'], '嘗試': n, '檔名': photo.name,
-                   '原圖SHA256': sha256(photo), '裁切SHA256': sha256(crop_path), '實際擺放': fmt(truth),
+                   '原圖SHA256': sha256(photo), '裁切SHA256': sha256(crop_path),
+                   '處方': item.get('處方', ''), '實際擺放': item['實際擺放'],
                    '預測': fmt(predicted), '全對': '是' if ok else '否',
                    '信心值': ' '.join(f'{c:.2f}' for c in result.boxes.conf.tolist()),
                    '拍照秒': f'{t1 - t0:.3f}', '辨識秒': f'{t2 - t1:.3f}', '總秒數': f'{t_shown - t0:.3f}',
@@ -238,7 +251,7 @@ def main() -> None:
         shoot(item)
 
     summary = {}
-    for group in ('主要', '加拍'):
+    for group in dict.fromkeys(i['組別'] for i in items):
         rows = [done[i['編號']] for i in items if i['組別'] == group and i['編號'] in done]
         times = [float(r['總秒數']) for r in rows]
         summary[group] = dict(n=len(rows), correct=sum(r['全對'] == '是' for r in rows),
@@ -249,7 +262,8 @@ def main() -> None:
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2))
     print('\n===== 完成 =====')
     for group, s in summary.items():
-        print(f"{group} {s['n']} 張：全對 {s['correct']}/{s['n']}，每張中位數 {s['median_seconds']} 秒、最慢 {s['max_seconds']} 秒")
+        label = f"符合處方 {s['correct']}/{s['n']}（不符＝警示）" if prescription_mode else f"全對 {s['correct']}/{s['n']}"
+        print(f"{group} {s['n']} 張：{label}，每張中位數 {s['median_seconds']} 秒、最慢 {s['max_seconds']} 秒")
     print(f'啟動＋預熱：{startup} 秒。照片與紀錄在 {out}')
 
 
